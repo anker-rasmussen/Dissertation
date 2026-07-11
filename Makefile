@@ -25,7 +25,7 @@ else
 endif
 
 .PHONY: help install-deps build build-release build-mpspdz build-playground \
-        run demo test clean bench bench-clean
+        run demo test clean bench bench-clean figures check-figures
 
 # ── Help ─────────────────────────────────────────────────────────────────────
 help: ## Show this help
@@ -253,3 +253,24 @@ wordcount: ## Update dissertation word count (writes Dissertation/wordcount.tex)
 
 pdf: wordcount ## Build dissertation PDF
 	cd $(DISS_DIR) && latexmk Dissertation.tex
+
+# ── Benchmark preprocessing (.dat + claims.tex) ─────────────────────────────
+
+PREPROCESS_SCRIPT := $(DISS_DIR)/scripts/preprocess_benchmarks.py
+FIGURES_DATA_DIR   := $(DISS_DIR)/Figures/data
+
+figures: ## Regenerate Dissertation/Figures/data/*.dat + claims.tex from bench-results CSVs
+	python3 $(PREPROCESS_SCRIPT) \
+		$(BENCH_OUT)/direct_mpc.csv \
+		$(BENCH_OUT)/veilid_auction.csv \
+		$(FIGURES_DATA_DIR)
+
+check-figures: ## Regenerate figures into a temp dir and fail if they drift from committed data
+	@TMP_DIR=$$(mktemp -d) && \
+	trap 'rm -rf "$$TMP_DIR"' EXIT && \
+	python3 $(PREPROCESS_SCRIPT) \
+		$(BENCH_OUT)/direct_mpc.csv \
+		$(BENCH_OUT)/veilid_auction.csv \
+		"$$TMP_DIR" && \
+	diff -ru $(FIGURES_DATA_DIR) "$$TMP_DIR" && \
+	echo "check-figures: no drift detected."
