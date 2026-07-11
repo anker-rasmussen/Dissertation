@@ -41,6 +41,29 @@ async-trait     & 0.1            & MIT/Apache-2.0 & Async trait support \\
   \item \textbf{libipspoof.so}: LD\_PRELOAD library from Veilid devcontainer for IP address spoofing in devnet. Source: Veilid repository (MPL-2.0).
 \end{itemize}
 
+\subsection*{Disclosure: Veilid Fork Used for Benchmarking}
+
+The Lattice application crate depends on \texttt{veilid-core} unmodified as
+a library — no application code requires a patched Veilid.  However, all
+devnet benchmarks reported in Chapter~\ref{sec:results} (Section~\ref{sec:results-benchmarks})
+were run against the author's fork of Veilid (MPL-2.0, modifications
+published under the same licence), rather than upstream, carrying the
+following devnet-support patches:
+\begin{itemize}[noitemsep]
+  \item A reduced unreliable-ping span, suited to localhost devnet testing
+    where the default span is tuned for wide-area network conditions.
+  \item Raised routing-table limits, needed to support the 40--80 node
+    devnets used in benchmarking.
+  \item Route-cache panics replaced with graceful error handling,
+    encountered during devnet route churn under load.
+\end{itemize}
+The fork also adds two new crates not present upstream: \textbf{veilid-playground}
+(the process-based devnet orchestrator, Section~\ref{sec:method-approach}) and
+\textbf{ipspoof} (the LD\_PRELOAD IP-spoofing library used to run many Veilid
+nodes with distinct addresses on one machine).  These patches and additions
+were necessary to make large-scale local benchmarking practical; they were
+not required for, and are not used by, the Lattice application itself.
+
 \subsection*{Code Reuse from Reference Applications}
 
 The Veilid project's \texttt{veilidchat} application was studied as a reference for Veilid API usage patterns (DHT record creation, routing context setup, message handling). No code was directly copied; API patterns were adapted for the auction use case.

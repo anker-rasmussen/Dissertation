@@ -30,6 +30,7 @@
 \sloppy                             % Woordafbreking
 \usepackage{listings}
 \usepackage{color} %red, green, blue, yellow, cyan, magenta, black, white
+\usepackage{xcolor}
 \definecolor{mygreen}{RGB}{28,172,0} % color values Red, Green, Blue
 \definecolor{mylilas}{RGB}{170,55,241}
 \graphicspath{ {Figures/} }
@@ -112,6 +113,11 @@
 % Render urldate as "accessed on <date>" instead of "visited on <date>"
 \DeclareFieldFormat{urldate}{\mkbibparens{accessed on #1}}
 \setlength{\bibitemsep}{0.5em}
+
+% Marker for values that require data not yet generated/regenerated.
+\newcommand{\dataTODO}[1]{\textcolor{red}{[DATA: #1]}}
+% Auto-load future generated claim macros (benchmark re-run) when present.
+\IfFileExists{Figures/data/claims.tex}{\input{Figures/data/claims.tex}}{}
 
 \begin{document}
 

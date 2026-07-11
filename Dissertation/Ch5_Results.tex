@@ -96,31 +96,38 @@ bids = Array(n_parties, sint)
 for i in range(n_parties):
     bids[i] = sint.get_input_from(i)
 
-# Find maximum bid and winner
-max_bid = bids[0]
-winner = sint(0)
-for i in range(1, n_parties):
-    is_higher = bids[i] > max_bid
-    max_bid = is_higher.if_else(bids[i], max_bid)
-    winner = is_higher.if_else(sint(i), winner)
+# Tournament (tree-reduction) argmax over (bid, party-index) pairs.
+# On a tie, the LOWER party index wins (matches a linear scan's '>').
+def combine(a, b):
+    a_val, a_idx = a
+    b_val, b_idx = b
+    is_higher = b_val > a_val
+    return (is_higher.if_else(b_val, a_val), is_higher.if_else(b_idx, a_idx))
 
-# Reveal winner and bid ONLY to party 0 (seller)
+pairs = [(bids[i], sint(i)) for i in range(n_parties)]
+max_bid, winner = util.tree_reduce(combine, pairs)
+
+# Reveal winner identity and winning bid ONLY to party 0 (seller)
 winner_id = winner.reveal_to(0)
 winning_bid = max_bid.reveal_to(0)
-print_ln_to(0, 'Winner: Party %s', winner_id)
-print_ln_to(0, 'Winning bid: %s', winning_bid)
 
-# Each other party learns only won/lost
+# Each other party privately learns only whether they won
 for party in range(n_parties):
     am_i_winner = (winner == sint(party)).reveal_to(party)
     print_ln_to(party, 'You won: %s', am_i_winner)
 \end{lstlisting}
 \caption{The MPC auction program (\texttt{auction\_n.mpc}), written in the
-  MP-SPDZ DSL.  The comparison on line~16 and conditional select on lines
-  17--18 are computed over secret-shared values - \(sint\), the provided primitive 
-  for an (appropriately named) secret int within SPDZ. No party sees intermediate results. 
-  The \texttt{reveal\_to(0)} calls on lines~21--22 ensure that
-  only party~0 (the seller) learns the winner identity and winning bid.}
+  MP-SPDZ DSL (abridged: argument parsing and status logging omitted).  The
+  current implementation finds the maximum bid via a balanced tournament
+  (tree) reduction over (bid, party-index) pairs rather than a linear scan,
+  so comparison depth is $O(\log N)$ rather than $O(N)$ and independent
+  comparisons at the same tree level can batch into the same communication
+  round(s).  The comparison on line~16 and the two conditional selects on
+  line~17 are computed over secret-shared values - \(sint\), the provided
+  primitive for an (appropriately named) secret int within SPDZ.  No party
+  sees intermediate results.  The \texttt{reveal\_to(0)} calls on
+  lines~23--24 ensure that only party~0 (the seller) learns the winner
+  identity and winning bid.}
 \label{lst:auction-mpc}
 \end{figure}
 
@@ -129,7 +136,7 @@ for party in range(n_parties):
 
 \subsubsection{The Auction Program}
 
-The \texttt{auction\_n.mpc} program (46 lines) implemented a first-price
+The \texttt{auction\_n.mpc} program (${\sim}$50 lines) implemented a first-price
 sealed-bid auction for $N$ parties.  Each party inputs their bid as a secret
 integer; the program computes the maximum and reveals (i)~the winner identity
 and winning bid to party~0 only, and (ii)~a binary ``won: 0/1'' to each other
@@ -160,20 +167,28 @@ longer wall-clock times.
 \textbf{Protocol} & $N$ & \textbf{Per-party (MB)} & \textbf{Total (MB)} &
   \textbf{App\_calls} \\
 \midrule
-MASCOT & $3$  & 37   & 107   & 3,416 \\
-MASCOT & $6$  & 209  & 1,192 & 38,165 \\
-MASCOT & $10$ & 653  & 6,213 & 198,747 \\
+MASCOT & $3$  & 37   & 111.9   & \dataTODO{pending} \\
+MASCOT & $6$  & 209  & 1250.6  & \dataTODO{pending} \\
+MASCOT & $10$ & 653  & 6512.5  & \dataTODO{pending} \\
 \midrule
-Shamir & $3$  & 0.02  & 0.11  & 4 \\
-Shamir & $6$  & 0.21  & 1.2   & 39 \\
-Shamir & $10$ & 0.61  & 4.2   & 134 \\
-Shamir & $20$ & 2.5   & 25.6  & 842 \\
+Shamir & $3$  & 0.02  & 0.12  & \dataTODO{pending} \\
+Shamir & $6$  & 0.21  & 1.26  & \dataTODO{pending} \\
+Shamir & $10$ & 0.61  & 4.40  & \dataTODO{pending} \\
+Shamir & $20$ & 2.5   & \dataTODO{no data} & \dataTODO{pending} \\
 \bottomrule
 \end{tabular}
-\caption{Data volumes tunnelled through Veilid per auction.  Each
-  \texttt{app\_call} carries up to 32\,KB of payload.  MASCOT transfers
-  roughly 1,000$\times$ more data than Shamir at $N{=}3$, growing to
-  1,500$\times$ at $N{=}10$ due to $O(N^2)$ pairwise OT.}
+\caption{Data volumes tunnelled through Veilid per auction.  Total is
+  computed in SI megabytes (KB$\times 1024/10^6$) from the measured tunnel
+  byte counts; Per-party is likewise SI MB.  App\_call counts are omitted
+  pending a harness change: they were previously derived as bytes/32768,
+  but real chunks are capped at 31,000 bytes, so the earlier figures were
+  incorrect.  Shamir $N{=}20$ total is unmeasured: no trial succeeded on the
+  40-node devnet (Figure~\ref{fig:success-rate}).  MASCOT transfers roughly
+  1,570$\times$ more data than Shamir at $N{=}3$, \emph{decreasing} to
+  roughly 1,070$\times$ at $N{=}10$ (not increasing, as
+  per-multiplication-gate complexity alone would suggest); see
+  Section~\ref{sec:results-benchmarks} for a discussion of why measured
+  whole-auction traffic does not follow the per-gate asymptotics directly.}
 \label{tab:tunnel-volumes}
 \end{table}
 
@@ -240,12 +255,16 @@ Table~\ref{tab:test-matrix} summarises the test suite.
 \toprule
 \textbf{Level} & \textbf{Scope} & \textbf{Count} & \textbf{Runtime} \\
 \midrule
-Unit        & Modules (traits, serialisation, crypto) & 169 & $< 1$\,s \\
-Integration & Full $N$-party auctions (mock DHT)      & 63  & $< 1$\,s \\
-E2E         & Playground devnet, real Veilid networking & 3           & 3--8\,min each \\
+Unit        & Modules (traits, serialisation, crypto) & 167 & $< 1$\,s \\
+Integration & Full $N$-party auctions (mock DHT)      & 57  & $< 1$\,s \\
+E2E         & Playground devnet, real Veilid networking & 20 & 3--8\,min each \\
 \bottomrule
 \end{tabular}
-\caption{Test matrix.}
+\caption{Test matrix.  Of the 20 E2E tests, 3 are the headline lifecycle
+  tests (happy path, sequential, concurrent); the remaining 17 are smoke and
+  edge-case tests.  All 20 are marked \texttt{\#[ignore]} by default because
+  they require a running devnet, and are run explicitly during benchmarking
+  and manual verification.}
 \label{tab:test-matrix}
 \end{table}
 
@@ -261,11 +280,12 @@ The mock-based integration tests exercise the auction state machine with
   \item Commitment verification rejects incorrect nonces.
 \end{itemize}
 
-All 232 tests (unit + integration) pass consistently with zero flakiness.
+All 224 unit and integration tests pass consistently with zero flakiness.
 
 \subsubsection{End-to-End Test Results}
 
-The three E2E tests ran against a 20-node playground devnet:
+Twenty E2E tests ran against a 20-node playground devnet.  Three are
+headline lifecycle tests:
 
 \begin{itemize}[noitemsep]
   \item \textbf{Happy path} (169\,s): single 3-party auction
@@ -276,7 +296,13 @@ The three E2E tests ran against a 20-node playground devnet:
     deadlines; verifies deterministic ordering prevents deadlock.
 \end{itemize}
 
-All three tests pass reliably on a clean devnet.  The devnet must be
+The remaining 17 tests cover node-attachment and DHT smoke checks and
+protocol edge cases (tampered messages, wrong signers, duplicate
+announcements, and similar) at smaller scope than the three headline tests.
+All 20 are marked \texttt{\#[ignore]} by default since they require a live
+devnet, and were run explicitly rather than as part of routine \texttt{cargo
+test}.  All three headline tests pass reliably on a clean devnet.  The
+devnet must be
 restarted between test runs because Veilid's routing tables retain stale
 entries for nodes that no longer exist; reconnecting on the same IP triggers
 a one-hour penalty before the node is accepted again.  Additionally,
@@ -287,19 +313,20 @@ generally reject multiple node identities from a single IP address.
 \subsection{Performance Benchmarks}
 \label{sec:results-benchmarks}
 
-The benchmark harness ran each configuration 5 times across three devnet
-sizes (40, 60, 80 nodes), with party counts from 3 to 20.  Benchmarks were
+The benchmark harness ran each configuration 10 times across three devnet
+sizes (40, 60, 80 nodes), with party counts from 3 to 20 (the $N{=}12$ MASCOT
+cell is the exception, with a single trial collected).  Benchmarks were
 run across two machines and results were combined:
 
 \begin{itemize}[noitemsep]
-  \item \textbf{Laptop}: AMD Ryzen AI 5 340 (12 cores) @ 4.90\,GHz,
+  \item \textbf{Laptop}: AMD Ryzen AI 5 340 (6 cores / 12 threads) @ 4.90\,GHz,
     32\,GB DDR5, Arch Linux.
   \item \textbf{Desktop}: AMD Ryzen 7 5800X (16 threads) @ 4.85\,GHz,
     32\,GB DDR4, Arch Linux.
 \end{itemize}
 
-Figures in this section are generated from 354 trial rows
-(153 direct TCP, 201 over Veilid).
+Figures in this section are generated from
+\dataTODO{regenerate trial counts from new campaign} trial rows.
 
 \input{Figures/benchmarks}
 
@@ -307,29 +334,37 @@ Figures in this section are generated from 354 trial rows
 
 Figure~\ref{fig:direct-mpc-baseline} shows MPC computation time on direct
 TCP (localhost, no Veilid overlay).  MASCOT scales quadratically with party
-count due to pairwise OT setup: 0.21\,s at $N{=}3$, rising to 5.83\,s at
-$N{=}10$.  Shamir scales linearly: 0.03\,s at $N{=}3$ to 0.58\,s at
-$N{=}20$.  The performance difference is roughly $30\times$ at $N{=}10$.
+count due to pairwise OT setup: 0.20\,s at $N{=}3$, rising to 5.97\,s at
+$N{=}10$.  Shamir scales linearly: 0.03\,s at $N{=}3$ to 0.57\,s at
+$N{=}20$.  The performance difference is roughly $40\times$ at $N{=}10$
+(5.971\,s vs.\ 0.143\,s).
 
 Figure~\ref{fig:bandwidth} shows the bandwidth cost: MASCOT sends 37\,MB per
-party at $N{=}3$ and 653\,MB at $N{=}10$ ($O(N^2)$ growth), while Shamir
-sends 0.02\,MB at $N{=}3$ and 2.5\,MB at $N{=}20$ (linear growth).
+party at $N{=}3$ and 653\,MB at $N{=}10$, while Shamir sends 0.02\,MB at
+$N{=}3$ and 2.5\,MB at $N{=}20$.  Per multiplication gate, MASCOT's pairwise
+OT is $O(N^2)$ and Shamir's secret sharing is $O(N)$; however, the auction
+circuit itself grows with $N$ (finding the maximum requires $N{-}1$
+comparisons), so measured whole-auction traffic grows faster than either
+per-gate bound alone would suggest.  Fitting the measured growth to a power
+law is left as \dataTODO{fitted scaling exponents}.
 
 \subsubsection{Veilid Tunnel Overhead}
 
 Figure~\ref{fig:overhead} compares direct TCP with Veilid-tunnelled MPC
-computation time.  The Veilid tunnel added approximately $15{-}19\times$
-overhead for MASCOT and $10{-}30\times$ for Shamir.  This section analyses
+computation time.  The Veilid tunnel added approximately $15{-}23\times$
+overhead for MASCOT and $12{-}31\times$ for Shamir.  This section analyses
 where that overhead comes from.
 
 \textbf{Per-round latency.}  Each MPC communication round requires at least
 one \texttt{app\_call} round trip through Veilid's onion-routed private routes.
-Each private route traverses two relay hops (the default on the devnet), so a
-single \texttt{app\_call} traverses at minimum four hops (sender $\to$ two
-relays $\to$ recipient, then back).  At each hop, Veilid performs
-Curve25519/XSalsa20-Poly1305 decryption on the envelope, routes the payload
-to the next hop, and re-encrypts.  Table~\ref{tab:per-round-latency} shows
-the resulting per-round latency for both protocols.
+The benchmarks used a 1-hop private route (reduced from Veilid's 2-hop
+default to suit the smaller devnet topology), so a single \texttt{app\_call}
+traverses the route out (sender $\to$ relay $\to$ recipient) and back
+(recipient $\to$ relay $\to$ sender).  At each hop,
+Veilid performs Curve25519/XSalsa20-Poly1305 decryption on the envelope,
+routes the payload to the next hop, and re-encrypts.
+Table~\ref{tab:per-round-latency} shows the resulting per-round latency for
+both protocols.
 
 \begin{table}[H]
 \centering
@@ -367,11 +402,13 @@ Shamir remains far faster due to fewer rounds and less data per round.
 \texttt{app\_call} round-trip time and pipeline depth.  With a pipeline depth
 of 8 and ${\thicksim}$18\,ms per \texttt{app\_call}, the theoretical maximum
 throughput is $8 \times 32\,\text{KB} / 18\,\text{ms} \approx 14\,\text{MB/s}$.
-In practice, the tunnel sustained approximately 2.5\,MB/s for MASCOT $N{=}3$
-(109\,MB in 44\,s of MPC time) and 3\,KB/s for Shamir $N{=}3$ (116\,KB in
-0.38\,s).  The gap between theoretical and observed throughput for MASCOT
-arises because not all 8 pipeline slots are always filled: the MP-SPDZ process
-alternates between sending data and waiting for responses in each round.
+In practice, the tunnel sustained approximately 8\,MB/s per party for MASCOT
+$N{=}3$ (${\sim}$112\,MB total across the 3 parties over the 4.61\,s median
+MPC wall time) and approximately 100\,KB/s per party for Shamir $N{=}3$
+(${\sim}$116\,KB total over the 0.38\,s median MPC wall time).  The gap
+between theoretical and observed throughput for MASCOT arises because not
+all 8 pipeline slots are always filled: the MP-SPDZ process alternates
+between sending data and waiting for responses in each round.
 
 \textbf{Cryptographic cost per hop.}  Each Veilid relay hop performs
 envelope decryption (XSalsa20-Poly1305) and re-encryption for the next hop.
@@ -427,7 +464,9 @@ itself.
 
 Not all trials succeeded.  Figure~\ref{fig:success-rate} shows success rates
 by party count and devnet size.  On the 40-node devnet, MASCOT achieved
-100\% success up to $N{=}12$ (the largest party count tested).  Shamir
+100\% success up to $N{=}10$ (ten trials per cell); a single $N{=}12$ trial
+also succeeded, though the sample size does not support a success-rate
+claim at that party count.  Shamir
 maintained high success rates up to $N{=}10$ (70\%) but dropped to 0\% at
 $N{=}20$.  On the 80-node devnet, both protocols degraded: MASCOT fell to
 10\% at $N{=}10$ and Shamir to 40\% at $N{=}20$.
@@ -501,8 +540,8 @@ $N{=}15$ achieved 70\% success on the 40-node devnet; $N{=}20$ succeeded on
 insufficient relay diversity at the smaller size.
 
 The bottleneck is not CPU or memory but \emph{Veilid route latency}.
-Table~\ref{tab:warm-cold} illustrates the difference between warm and cold
-devnets.
+Table~\ref{tab:veilid-vs-direct} illustrates the difference between the
+Veilid tunnel and a direct TCP connection.
 
 \begin{table}[H]
 \centering
@@ -513,13 +552,15 @@ devnets.
   \textbf{Total} & \textbf{ms/round} \\
 \midrule
 40-node devnet (median) & 4.61\,s  & 55.66\,s & 99.97\,s & 17.9 \\
-Direct TCP (no Veilid)  & 0.20\,s  & ---      & 0.20\,s  & 0.78 \\
+Direct TCP (no Veilid)  & 0.20\,s  & ---      & 0.20\,s  & 0.65 \\
 \bottomrule
 \end{tabular}
 \caption{MASCOT $N{=}3$: Veilid tunnel vs.\ direct TCP (40-node devnet,
-  10 successful trials).  The tunnel adds 17.1\,ms/round of overhead,
-  dominated by Veilid relay latency.}
-\label{tab:warm-cold}
+  10 successful trials).  ms/round is MPC time divided by round count
+  (257 rounds), matching Table~\ref{tab:per-round-latency}.  The tunnel
+  adds ${\sim}$17.2\,ms/round of overhead, dominated by Veilid relay
+  latency.}
+\label{tab:veilid-vs-direct}
 \end{table}
 
 The Veilid tunnel adds ${\thicksim}$18\,ms of network round-trip time per
@@ -623,6 +664,30 @@ small party counts:
 For small auctions (the common case in a marketplace), MASCOT's stronger
 security guarantee is significant, despite its higher computational cost.
 
+\subsubsection{Unbound MPC Input vs.\ Bid Commitment}
+
+Nothing in the protocol binds the value a bidder feeds into MP-SPDZ as their
+secret input to the SHA-256 commitment published at bid time.  The two are
+checked against each other only at verification: the seller compares the
+claimed winner's revealed bid and nonce against both the MPC output
+(\texttt{winning\_bid}) \emph{and} the on-DHT commitment
+$C = \text{SHA-256}(\mathit{bid} \| \mathit{nonce})$.  Because both checks
+must pass, a cheater cannot win with an inflated MPC input and then pay
+less: any mismatch between the MPC output and the commitment causes
+verification to fail and the auction to abort.  However, this does allow a
+malicious bidder to input a value into the MPC greater than their committed
+bid, win the computed maximum, and then fail verification, denying the
+auction to everyone (including the legitimate highest bidder).  This is a
+griefing / denial-of-service vector rather than a way to underpay.
+Non-winning bidders' commitments are never opened, by design, so this
+exposure does not extend to losers' privacy.
+
+\textbf{Severity}: Medium.  \textbf{Mitigation}: None currently.  Future work
+could bind the MPC input to the commitment in-circuit (using an
+MPC-friendly hash such as MiMC or Poseidon rather than SHA-256), require a
+deposit forfeited on failed verification, or re-run the auction excluding
+the party that failed verification.
+
 \subsubsection{Summary of Side Channels}
 
 Table~\ref{tab:side-channels} summarises the identified information leakage
@@ -641,6 +706,7 @@ Winner identity linkage                & Medium & By design & Seller \\
 DHT participation metadata             & Low    & Partially & Any DHT reader \\
 MPC route correlation                  & Medium & Partially & Network observer \\
 Shamir threshold ($N{=}3$)             & High   & Use MASCOT & Colluding parties \\
+MPC input $\neq$ committed bid          & Medium & No        & Malicious bidder (griefing) \\
 \bottomrule
 \end{tabular}
 \caption{Summary of residual information leakage channels.}

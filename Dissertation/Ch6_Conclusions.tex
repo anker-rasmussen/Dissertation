@@ -13,14 +13,14 @@
     the full auction lifecycle: listing creation with AES-256-GCM content
     encryption, sealed-bid submission with SHA-256 commitments, deadline-based
     expiry, and decryption key delivery to the verified winner.  This is
-    demonstrated by the integration test suite (232 passing tests) and three
+    demonstrated by the integration test suite (224 passing tests) and three
     end-to-end tests on the playground devnet.
 
   \item \textbf{Sealed-bid via MPC: achieved.}  The MASCOT and Shamir
     protocols both computed the correct winner without revealing non-winning
-    bid values.  The 46-line \texttt{auction\_n.mpc} program ran correctly
-    for party counts from 2 to 20 (Shamir) or 2 to 10 (MASCOT, limited by
-    Veilid tunnel throughput).
+    bid values.  The ${\sim}$50-line \texttt{auction\_n.mpc} program ran
+    correctly for party counts from 3 to 20 (Shamir) or 3 to 10 (MASCOT,
+    limited by Veilid tunnel throughput).
 
   \item \textbf{MPC-gated decryption: achieved (modified design).}  The
     PDD proposed 1-out-of-$N$ oblivious transfer for decryption key delivery.
@@ -36,14 +36,14 @@
     originally allocated was spent on MPC tunnel reliability and the MASCOT
     vs.\ Shamir benchmark comparison.
 \end{enumerate}
-9
+
 \subsection{Discussion}
 \label{sec:conc-discussion}
 
 The central question was whether MPC can be performed over a
 privacy-preserving peer-to-peer overlay at all.  The answer is yes: MASCOT
 and Shamir both produced correct auction results when tunnelled through
-Veilid's onion-routed private routes, for party counts from 2 to 20.  No
+Veilid's onion-routed private routes, for party counts from 3 to 20.  No
 trusted intermediary was required, no participant's IP address was exposed,
 and non-winning bid values were never revealed to anyone.
 
@@ -52,30 +52,38 @@ auction~\cite{bogetoft2009_mpc_live} demonstrated MPC for auctions, but over
 direct TCP among a small set of trusted servers.  This project showed that the
 same class of computation works in a fully decentralised, anonymous setting.
 The MPC tunnel sustained the hundreds of megabytes of traffic that MASCOT
-requires (109\,MB at $N{=}3$, 6.2\,GB at $N{=}10$) and delivered correct
-results at 100\% success rate up to $N{=}12$ on the 40-node devnet.
+requires (${\sim}$112\,MB at $N{=}3$, 6.5\,GB at $N{=}10$) and delivered
+correct results at 100\% success rate up to $N{=}10$ (ten trials per cell)
+on the 40-node devnet; a single $N{=}12$ trial also succeeded.
 
 \textbf{The cost of privacy is quantifiable.}  Veilid's onion routing added
-$15{-}19\times$ overhead to MASCOT computation time and $10{-}30\times$ to
-Shamir, attributable to ${\sim}$18\,ms per relay hop.  This is the
-fundamental cost of routing each MPC round through multiple encrypted hops
-rather than direct TCP, and it is the price paid for hiding participants'
-network identities.
+$15{-}23\times$ overhead to MASCOT computation time and $12{-}31\times$ to
+Shamir, attributable to ${\sim}$18\,ms per \texttt{app\_call} round trip.
+This is the fundamental cost of routing each MPC round through encrypted
+relay hops rather than direct TCP, and it is the price paid for hiding
+participants' network identities.
 
 \textbf{Route management overhead is separable and fixable.}  Route exchange
-dominated total auction time (over 70\% of wall-clock duration), but this is
-an artefact of Veilid's current single-active-route constraint, which forces
-routes to be created and exchanged fresh for every auction.  With persistent
-routes (planned for Veilid~0.6.0~\cite{rioux2026_routing_overhaul}), this
-cost would be amortised to near zero, reducing a 100\,s auction to
-${\sim}$15\,s.
+dominated total auction time (40--65\% of wall-clock duration, depending on
+protocol and party count), but this is an artefact of Veilid's current
+single-active-route constraint, which forces routes to be created and
+exchanged fresh for every auction.  With persistent routes (planned for
+Veilid~0.6.0~\cite{rioux2026_routing_overhaul}), route construction, DHT
+publishing, and route discovery would no longer be needed for every
+auction, roughly halving the ${\sim}$100\,s median total time at $N{=}3$;
+the MPC computation itself takes only ${\sim}$5\,s, so further reduction
+would require the remaining fixed coordination waits (e.g.\ the readiness
+barrier) to shrink as well.
 
 \textbf{The security model involves real tradeoffs.}  MASCOT provides stronger
 guarantees (dishonest majority) but at a bandwidth cost that limits practical
 party counts.  Shamir is dramatically cheaper but relies on an honest-majority
 assumption that may not hold in an open marketplace.  For small auctions
-($N{=}3$), MASCOT's stronger security is particularly valuable because a
-single corrupt party under Shamir breaks all privacy.
+($N{=}3$), MASCOT's stronger security is particularly valuable: Shamir at
+$N{=}3$ tolerates only a single corrupt party, so two colluding parties
+(for example, one bidder plus the seller) can reconstruct all shares and
+break privacy entirely, whereas MASCOT remains secure even against $N{-}1$
+colluding parties.
 
 \subsection{Legal, Social, Ethical and Professional Issues}
 \label{sec:conc-lsepi}
@@ -143,7 +151,7 @@ networking,rather than any intent to facilitate wrongdoing.
 
 The project's primary contribution is a proof of feasibility: multi-party
 computation can be performed over a privacy-preserving overlay network, and
-the cost of doing so can be measured.  Before this work, no empirical data
+the cost of doing so can be measured.  To the author's knowledge, no published empirical data
 existed on the overhead of tunnelling MPC through onion-routed messaging.
 The benchmarks confirmed that the honest-vs-dishonest-majority choice has
 first-order effects on both performance and reliability, not just theoretical
@@ -159,13 +167,16 @@ threat model can safely be relaxed in exchange for dramatically better
 scalability.
 
 The most important distinction that emerged is between \emph{fundamental}
-and \emph{accidental} overhead.  The MPC tunnel's 15--19$\times$ slowdown
+and \emph{accidental} overhead.  The MPC tunnel's 15--23$\times$ slowdown
 is fundamental: it is the cost of onion routing each round through encrypted
 relay hops, and it buys real privacy.  The route exchange overhead (50--90\,s
 per auction) is accidental: it results from Veilid's single-active-route
 constraint forcing route teardown and recreation for every auction.  With
-persistent routes, this cost disappears entirely, and the system becomes
-practical for interactive use (${\sim}$15\,s per auction at $N{=}3$).
+persistent routes, route construction, DHT publishing, and discovery would
+no longer be repeated for every auction, roughly halving the ${\sim}$100\,s
+median at $N{=}3$; the remaining fixed coordination waits (e.g.\ the
+readiness barrier) would need to shrink too before the system reaches the
+sub-10\,s range needed for a truly interactive experience.
 
 The most challenging aspect was Veilid's private route lifecycle.  Silent
 route death, the single-active-route constraint, and the undocumented

@@ -346,12 +346,21 @@ These two protocols represent opposite ends of the MPC trust spectrum:
 \begin{itemize}[noitemsep]
   \item \textbf{MASCOT} (dishonest majority, malicious security): tolerates
     up to $N{-}1$ corrupt parties.  Suitable for an untrusted P2P setting
-    where any participant might be adversarial.  The cost is $O(N^2)$
-    bandwidth from pairwise OT.
+    where any participant might be adversarial.  Per multiplication gate,
+    MASCOT's pairwise OT costs $O(N^2)$ total bandwidth.
   \item \textbf{Shamir} (honest majority, semi-honest security): requires
-    $< N/2$ corrupt parties.  Much lower communication overhead (linear in
-    $N$), but the assumption may not hold in an open marketplace.
+    $< N/2$ corrupt parties.  Per multiplication gate, Shamir's
+    secret-sharing communication costs $O(N)$ per party, much lower than
+    MASCOT, but the honest-majority assumption may not hold in an open
+    marketplace.
 \end{itemize}
+
+These figures describe the cost of a single multiplication gate; the
+auction circuit itself also grows with $N$ (finding the maximum requires
+$N{-}1$ comparisons), so measured whole-auction bandwidth grows faster than
+either per-gate bound alone would suggest (Section~\ref{sec:results-benchmarks}).
+Fitted scaling exponents for the measured data are left as
+\dataTODO{fitted scaling exponents}.
 
 Replicated secret sharing (3-party, honest majority) was used during early
 development as the simplest protocol to validate the integration pipeline.  It
@@ -390,22 +399,26 @@ built for E2E testing, bypassing the UI entirely.
 Testing followed a three-tier approach:
 
 \begin{enumerate}
-  \item \textbf{Unit tests} (${\sim}$169 tests): in \texttt{src/} alongside
+  \item \textbf{Unit tests} (167 tests): in \texttt{src/} alongside
     modules.  Fast, isolated, no network dependencies.
-  \item \textbf{Integration tests} (${\sim}$63 tests): in \texttt{tests/}.
+  \item \textbf{Integration tests} (57 tests): in \texttt{tests/}.
     Use mock DHT, mock time, and mock randomness to simulate full $N$-party
     auction flows.  A \texttt{MultiPartyHarness} sets up $N$ independent
     \texttt{AuctionLogic} instances sharing a \texttt{MockDht} backend,
     enabling deterministic testing of bid ordering, ties, edge cases, and
     MPC output parsing.  All integration tests complete in under one second.
-  \item \textbf{End-to-end tests} (3~tests): in \texttt{tests/e2e/}.  Run
+  \item \textbf{End-to-end tests} (20~tests): in \texttt{tests/e2e/}.  Run
     against the playground devnet with \texttt{LD\_PRELOAD} IP spoofing.  Each
     test launches separate OS processes (\texttt{market-headless}) and
-    exercises the full Veilid networking stack.  These tests run sequentially
-    (\texttt{-{}-test-threads=1}) because they share Veilid infrastructure.
+    exercises the full Veilid networking stack.  All 20 are marked
+    \texttt{\#[ignore]} by default (they require a running devnet) and run
+    sequentially (\texttt{-{}-test-threads=1}) because they share Veilid
+    infrastructure.  Three are headline lifecycle tests exercising the full
+    auction flow; the remaining 17 are smaller-scope smoke and edge-case
+    tests.
 \end{enumerate}
 
-The three E2E tests cover:
+The three headline E2E tests cover:
 \begin{itemize}[noitemsep]
   \item \textbf{Happy path}: single auction, 3~parties, listing
     $\rightarrow$ bids $\rightarrow$ MPC $\rightarrow$ verification
@@ -422,11 +435,16 @@ The three E2E tests cover:
 
 The project built on three major external components:
 \begin{itemize}[noitemsep]
-  \item \textbf{Veilid} (MPL-2.0): P2P networking, DHT, private routing.
-    Used as a library dependency; no modifications to Veilid source were
-    required for the Lattice application.
+  \item \textbf{Veilid} (MPL-2.0): P2P networking, DHT, private routing.  The
+    Lattice application crate depends on \texttt{veilid-core} unmodified as
+    a library; however, the benchmarks (Section~\ref{sec:results-benchmarks})
+    were run against the author's Veilid fork, which carries devnet-support
+    patches (a reduced unreliable-ping span for localhost testing, raised
+    routing-table limits for large devnets, and route-cache panics replaced
+    with graceful handling) plus the new \texttt{veilid-playground} and
+    \texttt{ipspoof} crates; see Appendix~\ref{app:reuse} for details.
   \item \textbf{MP-SPDZ} (BSD-3-Clause): MPC protocol execution.  The
-    46-line \texttt{auction\_n.mpc} program is original; the framework
+    ${\sim}$50-line \texttt{auction\_n.mpc} program is original; the framework
     binaries are used unmodified.
 \end{itemize}
 
