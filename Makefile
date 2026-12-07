@@ -85,6 +85,9 @@ build-playground: ## Build veilid-server + ipspoof + playground binary
 		-p veilid-server -p veilid-ipspoof -p veilid-playground
 
 # ── Demo ─────────────────────────────────────────────────────────────────────
+# Note: veilid-core tracing targets are *facility names* (rpc, net, rtab, stor, …),
+# not the crate name, so RUST_LOG=veilid_core=debug matches nothing. To trace RPC
+# operations (op ids) across nodes use e.g. RUST_LOG=market=info,rpc=debug,net=debug.
 run: build-playground build-mpspdz build-release ## Launch 3 interactive nodes (no auto-demo)
 	@echo "Cleaning previous data..."; \
 	pkill -x veilid-server 2>/dev/null || true; \

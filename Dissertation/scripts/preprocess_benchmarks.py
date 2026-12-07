@@ -55,9 +55,20 @@ FAILURE_REASONS = [
     "synack",
     "mpc",
     "verification",
+    "mpc_output",
     "key_delivery",
     "timeout",
 ]
+
+# Headline slice used for every headline claim/figure: cold devnet, 1-hop
+# private routes (veilid) and no artificial network delay (direct).
+HEADLINE_HOP = 1
+HEADLINE_WARM = False
+HEADLINE_NETEM = 0
+
+# Cells with fewer successful trials than this are excluded from derived
+# min/max claims (a median over 1-2 trials is not a meaningful statistic).
+MIN_SUCCESS_FOR_CLAIM = 3
 
 TESTDATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
 
@@ -148,6 +159,16 @@ def fmt(v, nd=4):
 
 def fmt_or_nan(v, nd=4):
     return "nan" if v is None else fmt(v, nd)
+
+
+def slice_suffix(hop, warm):
+    """File-name suffix for a (hop_count, warm_devnet) slice; empty for the
+    headline (cold, hop=1) slice."""
+    return ("" if hop == HEADLINE_HOP else f"_hop{hop}") + ("_warm" if warm else "")
+
+
+def is_headline(r):
+    return r["hop_count"] == HEADLINE_HOP and r["warm_devnet"] is HEADLINE_WARM
 
 
 def write_dat(path, header, rows):
@@ -415,10 +436,20 @@ def process_veilid_dat_files(veilid_rows, out_dir):
 
 
 def process_success_files(veilid_rows, out_dir):
-    """success_<proto>.dat: Wilson 95% score intervals on the success rate,
-    aggregated over hop_count/warm_devnet (but split by devnet size), with
-    ALL attempt rows as the denominator (not just rows that reached a given
-    phase)."""
+    """success_<proto>.dat: Wilson 95% score intervals on the success rate
+    for the headline slice ONLY (hop_count=1, warm_devnet=false), split by
+    devnet size, with ALL attempt rows as the denominator (not just rows
+    that reached a given phase). Every other (hop, warm) slice present goes
+    to its own success_<proto>_hop<H>[_warm].dat file; slices are never
+    pooled."""
+    by_slice = defaultdict(list)
+    for r in veilid_rows:
+        by_slice[(r["hop_count"], r["warm_devnet"])].append(r)
+    for (hop, warm), slice_rows in sorted(by_slice.items()):
+        _write_success_slice(slice_rows, out_dir, slice_suffix(hop, warm))
+
+
+def _write_success_slice(veilid_rows, out_dir, suffix):
     by_proto = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for r in veilid_rows:
         by_proto[r["protocol"]][r["devnet_nodes"]][r["num_parties"]].append(r)
@@ -443,7 +474,7 @@ def process_success_files(veilid_rows, out_dir):
                 else:
                     row += ["nan", "nan", "nan"]
             rows.append(row)
-        write_dat(os.path.join(out_dir, f"success_{proto}.dat"), header, rows)
+        write_dat(os.path.join(out_dir, f"success_{proto}{suffix}.dat"), header, rows)
 
 
 def compute_success_stats(rows):
@@ -468,13 +499,83 @@ def process_failure_files(veilid_rows, out_dir):
         if not r["success"] and r["failure_reason"]:
             counts[(r["protocol"], r["num_parties"])][r["failure_reason"]] += 1
 
-    header = ["parties"] + FAILURE_REASONS
+    header = ["parties"] + FAILURE_REASONS + ["other"]
     for proto, parties_set in proto_parties.items():
         rows = []
         for parties in sorted(parties_set):
             c = counts.get((proto, parties), {})
-            rows.append([parties] + [c.get(reason, 0) for reason in FAILURE_REASONS])
+            other = sum(v for k, v in c.items() if k not in FAILURE_REASONS)
+            rows.append([parties] + [c.get(reason, 0) for reason in FAILURE_REASONS] + [other])
         write_dat(os.path.join(out_dir, f"failure_{proto}.dat"), header, rows)
+
+
+def process_failures_summary(veilid_rows, out_dir):
+    """failures_summary.dat: one row per cell (protocol, devnet_nodes,
+    hop_count, warm_devnet, num_parties) — never pooled across slices — with
+    attempts, successes and a count per failure_reason. Reasons not in
+    FAILURE_REASONS (and failed rows with an empty reason) land in 'other'
+    so that no failure is silently dropped."""
+    groups = group_veilid_rows(veilid_rows)
+    header = ["protocol", "devnet", "hop", "warm", "parties", "n_total", "n_success"] \
+        + FAILURE_REASONS + ["other"]
+    rows = []
+    for key in sorted(groups.keys(), key=lambda k: (k[0], k[1], k[2], k[3], k[4])):
+        proto, devnet, hop, warm, parties = key
+        grp = groups[key]
+        n_success = sum(1 for r in grp if r["success"])
+        c = defaultdict(int)
+        for r in grp:
+            if not r["success"]:
+                reason = r["failure_reason"]
+                c[reason if reason in FAILURE_REASONS else "other"] += 1
+        rows.append([proto, devnet, hop, "true" if warm else "false", parties, len(grp), n_success]
+                    + [c.get(reason, 0) for reason in FAILURE_REASONS] + [c.get("other", 0)])
+    write_dat(os.path.join(out_dir, "failures_summary.dat"), header, rows)
+
+
+def _median_or_nan(vals, nd, scale=1.0):
+    return fmt(median(vals) * scale, nd) if vals else "nan"
+
+
+def process_detail_files(veilid_rows, out_dir):
+    """detail_<proto>.dat: per-cell (devnet, parties) medians over the
+    SUCCESSFUL trials of the headline slice (hop_count=1, cold) — rounds,
+    mpc_self_secs, app_calls_sent, tunnel bytes (sum over parties, in MB),
+    data_sent_mb and global_data_mb — for generating the Ch5 tables. A cell
+    with n_success == 0 writes nan for every metric, never zeros."""
+    groups = group_veilid_rows([r for r in veilid_rows if is_headline(r)])
+    header = [
+        "devnet", "parties", "n_total", "n_success",
+        "rounds_median", "mpc_self_median", "mpc_wall_median",
+        "app_calls_sent_median", "tunnel_sent_mb_median", "tunnel_recv_mb_median",
+        "data_sent_mb_median", "global_data_mb_median",
+    ]
+    by_proto = defaultdict(list)
+    for key in sorted(groups.keys(), key=lambda k: (k[0], k[1], k[4])):
+        by_proto[key[0]].append(key)
+    mb = 1.0 / (1024.0 * 1024.0)
+    for proto, keys in by_proto.items():
+        rows = []
+        for key in keys:
+            grp = groups[key]
+            succ = [r for r in grp if r["success"]]
+
+            def vals(field):
+                return [r[field] for r in succ if r[field] is not None]
+
+            rounds = vals("rounds")
+            rows.append([
+                key[1], key[4], len(grp), len(succ),
+                str(int(round(median(rounds)))) if rounds else "nan",
+                _median_or_nan(vals("mpc_self_secs"), 2),
+                _median_or_nan(vals("mpc_wall_secs"), 2),
+                _median_or_nan(vals("app_calls_sent"), 1),
+                _median_or_nan(vals("tunnel_bytes_sent"), 3, mb),
+                _median_or_nan(vals("tunnel_bytes_recv"), 3, mb),
+                _median_or_nan(vals("data_sent_mb"), 3),
+                _median_or_nan(vals("global_data_mb"), 3),
+            ])
+        write_dat(os.path.join(out_dir, f"detail_{proto}.dat"), header, rows)
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +590,15 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
     if the machines differ, a warning is printed and the (unmatched) data
     is emitted anyway rather than silently dropped.
 
-    Returns {protocol: {num_parties: overhead_mpc}} for the claims macros.
+    Two overhead factors are emitted, clearly named:
+      overhead_mpc   = veilid mpc_wall median / direct wall_clock median
+                       (wall-based; historical column, kept for figures)
+      overhead_mpc_vs_direct_mpctime
+                     = veilid mpc_wall median / direct mpc_time median
+                       (MP-SPDZ self-reported compute time as the baseline)
+
+    Returns ({protocol: {num_parties: overhead_mpc}},
+             {protocol: {num_parties: overhead_mpc_vs_direct_mpctime}}).
     """
     groups = group_veilid_rows(veilid_rows)
 
@@ -504,9 +613,12 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
         "veilid_mpc_median", "veilid_mpc_q25", "veilid_mpc_q75",
         "veilid_total_median", "veilid_total_q25", "veilid_total_q75",
         "overhead_mpc", "overhead_total",
+        "direct_mpctime_median", "direct_mpctime_q25", "direct_mpctime_q75",
+        "overhead_mpc_vs_direct_mpctime",
     ]
 
     overhead_results = {}
+    overhead_mpctime_results = {}
 
     for proto in ["mascot", "shamir"]:
         parties_set = sorted(set(
@@ -516,6 +628,7 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
 
         out_rows = []
         proto_overheads = {}
+        proto_overheads_mpctime = {}
 
         for parties in parties_set:
             vrows = groups.get((proto, devnet, 1, False, parties), [])
@@ -544,6 +657,7 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
                         use_drows = matched
 
             direct_walls = [r["wall_clock_secs"] for r in use_drows]
+            direct_mpcs = [r["mpc_time_secs"] for r in use_drows]
             v_mpc = [r["mpc_wall_secs"] for r in vsucc]
             v_total = [r["total_secs"] for r in vsucc if r["total_secs"] is not None]
 
@@ -553,6 +667,8 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
 
             overhead_mpc = (v_mpc_med / d_med) if d_med > 0 else None
             overhead_total = (v_total_med / d_med) if (v_total_med is not None and d_med > 0) else None
+            d_mpc_med = median(direct_mpcs)
+            overhead_mpctime = (v_mpc_med / d_mpc_med) if d_mpc_med > 0 else None
 
             out_rows.append([
                 parties,
@@ -563,22 +679,29 @@ def process_overhead(direct_rows, veilid_rows, out_dir, devnet=40):
                 fmt(percentile(v_total, 0.75), 2) if v_total else "nan",
                 fmt(overhead_mpc, 1) if overhead_mpc is not None else "nan",
                 fmt(overhead_total, 1) if overhead_total is not None else "nan",
+                fmt(d_mpc_med), fmt(percentile(direct_mpcs, 0.25)),
+                fmt(percentile(direct_mpcs, 0.75)),
+                fmt(overhead_mpctime, 1) if overhead_mpctime is not None else "nan",
             ])
             if overhead_mpc is not None:
                 proto_overheads[parties] = overhead_mpc
+            if overhead_mpctime is not None:
+                proto_overheads_mpctime[parties] = overhead_mpctime
 
         if out_rows:
             write_dat(os.path.join(out_dir, f"overhead_{proto}.dat"), header, out_rows)
 
         overhead_results[proto] = proto_overheads
+        overhead_mpctime_results[proto] = proto_overheads_mpctime
 
-    return overhead_results
+    return overhead_results, overhead_mpctime_results
 
 
 def compute_route_share(veilid_rows, devnet=40, protocol="mascot"):
     """min/max over N of (route_exchange_secs / total_secs * 100), computed
     from medians at the cold (hop=1, warm=false) slice at the given devnet
-    size. Returns (min_pct, max_pct), either None if no data."""
+    size. Cells with fewer than MIN_SUCCESS_FOR_CLAIM successful trials are
+    ignored. Returns (min_pct, max_pct), either None if no data."""
     groups = group_veilid_rows(veilid_rows)
     parties_set = sorted(set(
         k[4] for k in groups
@@ -591,7 +714,7 @@ def compute_route_share(veilid_rows, devnet=40, protocol="mascot"):
         succ = [r for r in grp if r["success"]
                 and r["route_exchange_secs"] is not None
                 and r["total_secs"] is not None]
-        if not succ:
+        if len(succ) < MIN_SUCCESS_FOR_CLAIM:
             continue
         route_med = median([r["route_exchange_secs"] for r in succ])
         total_med = median([r["total_secs"] for r in succ])
@@ -607,14 +730,18 @@ def compute_route_share(veilid_rows, devnet=40, protocol="mascot"):
 # claims.tex
 # ---------------------------------------------------------------------------
 
-def write_claims(direct_rows, veilid_rows, by_proto_netem_direct, overhead_results, out_dir):
+def write_claims(direct_rows, veilid_rows, by_proto_netem_direct, overhead_results, out_dir,
+                 overhead_mpctime_results=None):
     lines = [
         "% Auto-generated by preprocess_benchmarks.py — do not edit manually.",
         "% Regenerate with: make figures",
+        "% \\providecommand+\\renewcommand: safe to \\input more than once, and",
+        "% overrides any \\providecommand fallback defined before it.",
     ]
+    overhead_mpctime_results = overhead_mpctime_results or {}
 
     def macro(name, value):
-        lines.append(f"\\newcommand{{\\{name}}}{{{value}}}")
+        lines.append(f"\\providecommand{{\\{name}}}{{}}\\renewcommand{{\\{name}}}{{{value}}}")
 
     def macro_or_todo(name, value, fmt_str="{:.2f}"):
         if value is None:
@@ -622,11 +749,22 @@ def write_claims(direct_rows, veilid_rows, by_proto_netem_direct, overhead_resul
         else:
             macro(name, fmt_str.format(value))
 
+    # All-rows counts (every attempt, every slice: incl. failures, netem,
+    # hop2 and warm rows). Kept under their historical names.
     n_direct = len(direct_rows)
     n_veilid = len(veilid_rows)
     macro("TrialCountDirect", n_direct)
     macro("TrialCountVeilid", n_veilid)
     macro("TrialCountTotal", n_direct + n_veilid)
+    veilid_succ_all = sum(1 for r in veilid_rows if r["success"])
+    macro("TrialAttemptsVeilidAll", n_veilid)
+    macro("TrialSuccessesVeilidAll", veilid_succ_all)
+    # Headline slice: direct netem=0; veilid cold, hop=1.
+    direct_headline = sum(1 for r in direct_rows if r["netem_delay_ms"] == HEADLINE_NETEM)
+    veilid_headline = [r for r in veilid_rows if is_headline(r)]
+    macro("TrialCountDirectHeadline", direct_headline)
+    macro("TrialAttemptsVeilidHeadline", len(veilid_headline))
+    macro("TrialSuccessesVeilidHeadline", sum(1 for r in veilid_headline if r["success"]))
 
     for proto, macro_pp, macro_g in [
         ("mascot", "MascotPerPartyExponent", "MascotGlobalExponent"),
@@ -640,13 +778,14 @@ def write_claims(direct_rows, veilid_rows, by_proto_netem_direct, overhead_resul
         ("mascot", "MascotOverheadMinFactor", "MascotOverheadMaxFactor"),
         ("shamir", "ShamirOverheadMinFactor", "ShamirOverheadMaxFactor"),
     ]:
-        vals = overhead_results.get(proto, {})
-        if vals:
-            macro_or_todo(macro_min, min(vals.values()), "{:.1f}")
-            macro_or_todo(macro_max, max(vals.values()), "{:.1f}")
-        else:
-            macro_or_todo(macro_min, None)
-            macro_or_todo(macro_max, None)
+        prefix = macro_min[: -len("OverheadMinFactor")]
+        for kind, results in (("", overhead_results), ("Wall", overhead_results),
+                              ("MpcTime", overhead_mpctime_results)):
+            vals = results.get(proto, {})
+            name_min = f"{prefix}Overhead{kind}MinFactor"
+            name_max = f"{prefix}Overhead{kind}MaxFactor"
+            macro_or_todo(name_min, min(vals.values()) if vals else None, "{:.1f}")
+            macro_or_todo(name_max, max(vals.values()) if vals else None, "{:.1f}")
 
     route_lo, route_hi = compute_route_share(veilid_rows, devnet=40, protocol="mascot")
     macro_or_todo("MascotRouteShareMinPct", route_lo, "{:.1f}")
@@ -678,12 +817,17 @@ def process_all(direct_csv, veilid_csv, out_dir):
 
     print("Computing failure breakdowns...")
     process_failure_files(veilid_rows, out_dir)
+    process_failures_summary(veilid_rows, out_dir)
+
+    print("Computing per-cell detail tables...")
+    process_detail_files(veilid_rows, out_dir)
 
     print("Computing overhead factors...")
-    overhead_results = process_overhead(direct_rows, veilid_rows, out_dir)
+    overhead_results, overhead_mpctime_results = process_overhead(direct_rows, veilid_rows, out_dir)
 
     print("Writing claims.tex...")
-    write_claims(direct_rows, veilid_rows, by_proto_netem, overhead_results, out_dir)
+    write_claims(direct_rows, veilid_rows, by_proto_netem, overhead_results, out_dir,
+                 overhead_mpctime_results)
 
     return direct_rows, veilid_rows
 
@@ -849,6 +993,16 @@ def build_veilid_fixture_rows():
         rows.append(base_row("mascot", 40, 6, 1, True, i, True, None,
                               mpc_wall=30.0, total=30.0, route=1.0))
 
+    # N=10 (mascot, devnet 40, cold hop=1): zero successes, with reasons
+    # incl. one unknown -> nan metrics, 'other' bucket in failures_summary.
+    for i, reason in enumerate(("route_exchange", "mpc_output", "weird_reason"), start=1):
+        rows.append(base_row("mascot", 40, 10, 1, False, i, False, reason))
+    # N=12 (mascot, devnet 40, cold hop=1): only 2 successes with a 50%
+    # route share -> must be ignored by compute_route_share (< 3 successes).
+    for i in range(1, 3):
+        rows.append(base_row("mascot", 40, 12, 1, False, i, True, None,
+                              mpc_wall=50.0, total=100.0, route=50.0))
+
     # A little data at a second devnet size (60) to exercise multi-devnet
     # file generation.
     for i in range(1, 4):
@@ -856,6 +1010,16 @@ def build_veilid_fixture_rows():
                               mpc_wall=22.0, total=22.0, route=1.0))
 
     return rows
+
+
+def write_fixtures(dest_dir):
+    """Write both fixture CSVs into dest_dir; returns (direct_path, veilid_path)."""
+    os.makedirs(dest_dir, exist_ok=True)
+    direct_path = os.path.join(dest_dir, "direct_mpc_fixture.csv")
+    veilid_path = os.path.join(dest_dir, "veilid_auction_fixture.csv")
+    write_csv_fixture(direct_path, DIRECT_HEADER, build_direct_fixture_rows())
+    write_csv_fixture(veilid_path, VEILID_HEADER, build_veilid_fixture_rows())
+    return direct_path, veilid_path
 
 
 def write_csv_fixture(path, header, rows):
@@ -916,15 +1080,23 @@ def run_self_test():
     check("success numerator reads `success` column only (3)", n_success == 3)
     check("success rate == 0.6", abs(rate - 0.6) < 1e-9)
 
-    # --- end-to-end against persisted fixture CSVs ------------------------
-    os.makedirs(TESTDATA_DIR, exist_ok=True)
-    direct_fixture_path = os.path.join(TESTDATA_DIR, "direct_mpc_fixture.csv")
-    veilid_fixture_path = os.path.join(TESTDATA_DIR, "veilid_auction_fixture.csv")
-    write_csv_fixture(direct_fixture_path, DIRECT_HEADER, build_direct_fixture_rows())
-    write_csv_fixture(veilid_fixture_path, VEILID_HEADER, build_veilid_fixture_rows())
-
+    # --- end-to-end against generated fixture CSVs -------------------------
+    # Fixtures are generated into a temp dir (the self-test must not rewrite
+    # the persisted copies under testdata/ as a side effect); the persisted
+    # copies are only compared, and refreshed via --regen-fixtures.
     tmp_out = tempfile.mkdtemp(prefix="preprocess_selftest_")
+    tmp_fix = tempfile.mkdtemp(prefix="preprocess_selftest_fixtures_")
     try:
+        direct_fixture_path, veilid_fixture_path = write_fixtures(tmp_fix)
+        for name, path in (("direct_mpc_fixture.csv", direct_fixture_path),
+                           ("veilid_auction_fixture.csv", veilid_fixture_path)):
+            persisted = os.path.join(TESTDATA_DIR, name)
+            if os.path.isfile(persisted):
+                with open(persisted) as a, open(path) as b:
+                    same = a.read() == b.read()
+                check(f"persisted testdata/{name} matches generator "
+                      f"(run --regen-fixtures if intended)", same)
+
         direct_rows, veilid_rows = process_all(direct_fixture_path, veilid_fixture_path, tmp_out)
 
         check("end-to-end: TrialCountDirect > 0", len(direct_rows) > 0)
@@ -938,6 +1110,8 @@ def run_self_test():
             "success_mascot.dat", "success_shamir.dat",
             "failure_mascot.dat", "failure_shamir.dat",
             "overhead_mascot.dat", "overhead_shamir.dat",
+            "success_mascot_hop2.dat", "success_mascot_warm.dat",
+            "detail_mascot.dat", "detail_shamir.dat", "failures_summary.dat",
             "claims.tex",
         ):
             check(f"end-to-end: {fname} exists", os.path.isfile(os.path.join(tmp_out, fname)))
@@ -947,7 +1121,7 @@ def run_self_test():
             claims_text = f.read()
 
         def macro_value(name):
-            marker = f"\\newcommand{{\\{name}}}{{"
+            marker = f"\\renewcommand{{\\{name}}}{{"
             idx = claims_text.find(marker)
             if idx == -1:
                 return None
@@ -1003,10 +1177,124 @@ def run_self_test():
         check("no shamir hop2 file (none in fixture)",
               not os.path.isfile(os.path.join(tmp_out, "veilid_shamir_40_hop2.dat")))
 
+        run_extended_checks(check, tmp_out, claims_text, macro_value, veilid_rows)
+
     finally:
         shutil.rmtree(tmp_out, ignore_errors=True)
+        shutil.rmtree(tmp_fix, ignore_errors=True)
 
     return ok
+
+
+def _read_dat(path):
+    with open(path) as f:
+        lines = f.read().splitlines()
+    header = lines[0].split()
+    return [dict(zip(header, l.split())) for l in lines[1:]]
+
+
+def run_extended_checks(check, out_dir, claims_text, macro_value, veilid_rows):
+    """Checks for the preprocessing fixes (claims safety, slice separation,
+    min-success rule, nan for empty cells, mpc-time overhead, detail and
+    failure summaries)."""
+    # claims.tex must be safe to \input twice.
+    macro_lines = [l for l in claims_text.splitlines() if l and not l.startswith("%")]
+    check("claims: no bare \\newcommand", "\\newcommand" not in claims_text)
+    check("claims: every macro uses \\providecommand+\\renewcommand",
+          bool(macro_lines) and all(l.startswith("\\providecommand{") and "}\\renewcommand{" in l
+                                    for l in macro_lines))
+    latex = shutil.which("pdflatex")
+    if latex:
+        import subprocess
+        doc = os.path.join(out_dir, "double_input.tex")
+        with open(doc, "w") as f:
+            f.write("\\documentclass{article}\n\\newcommand{\\dataTODO}[1]{#1}\n"
+                    "\\input{claims.tex}\n\\input{claims.tex}\n"
+                    "\\providecommand{\\TrialCountDirect}{fallback}\n"
+                    "\\begin{document}\\TrialCountDirect\\end{document}\n")
+        try:
+            res = subprocess.run([latex, "-interaction=nonstopmode", "-halt-on-error",
+                                  "double_input.tex"], cwd=out_dir, capture_output=True,
+                                 timeout=120)
+            check("claims: pdflatex accepts claims.tex \\input twice", res.returncode == 0)
+        except (OSError, subprocess.SubprocessError):
+            print("[self-test] SKIP: pdflatex double-input check (pdflatex failed to run)")
+    else:
+        print("[self-test] SKIP: pdflatex double-input check (pdflatex not found)")
+
+    # Headline vs all-rows trial counts.
+    direct_fix = build_direct_fixture_rows()
+    check("claims: TrialCountDirectHeadline counts netem=0 rows only",
+          macro_value("TrialCountDirectHeadline")
+          == str(sum(1 for r in direct_fix if r["netem_delay_ms"] == 0)))
+    headline = [r for r in veilid_rows if is_headline(r)]
+    check("claims: TrialAttemptsVeilidHeadline counts cold hop=1 rows only",
+          macro_value("TrialAttemptsVeilidHeadline") == str(len(headline))
+          and len(headline) < len(veilid_rows))
+    check("claims: TrialSuccessesVeilidHeadline counts successes only",
+          macro_value("TrialSuccessesVeilidHeadline")
+          == str(sum(1 for r in headline if r["success"])))
+    check("claims: TrialSuccessesVeilidAll counts successes only",
+          macro_value("TrialSuccessesVeilidAll")
+          == str(sum(1 for r in veilid_rows if r["success"])))
+
+    # Route share ignores the N=12 cell (2 successes, 50% share).
+    check("claims: route share ignores cells with < 3 successes",
+          macro_value("MascotRouteShareMaxPct") == "20.0")
+
+    # Overhead: wall-based alias + mpc-time-based factor (direct mpc medians
+    # 1.8/3.6/7.2s vs veilid mpc_wall medians 20/48/120s).
+    check("claims: MascotOverheadWallMinFactor == 10.0",
+          macro_value("MascotOverheadWallMinFactor") == "10.0")
+    check("claims: MascotOverheadMpcTimeMinFactor == 11.1",
+          macro_value("MascotOverheadMpcTimeMinFactor") == "11.1")
+    check("claims: MascotOverheadMpcTimeMaxFactor == 16.7",
+          macro_value("MascotOverheadMpcTimeMaxFactor") == "16.7")
+    ov = {r["parties"]: r for r in _read_dat(os.path.join(out_dir, "overhead_mascot.dat"))}
+    check("overhead_mascot.dat N=4 overhead_mpc_vs_direct_mpctime == 11.1",
+          ov.get("4", {}).get("overhead_mpc_vs_direct_mpctime") == "11.1")
+
+    # Success files: headline only; other slices in their own files.
+    succ = {r["parties"] for r in _read_dat(os.path.join(out_dir, "success_mascot.dat"))}
+    check("success_mascot.dat excludes hop2 (N=5) and warm (N=6) rows",
+          "5" not in succ and "6" not in succ and "4" in succ)
+    hop2 = {r["parties"] for r in _read_dat(os.path.join(out_dir, "success_mascot_hop2.dat"))}
+    warm = {r["parties"] for r in _read_dat(os.path.join(out_dir, "success_mascot_warm.dat"))}
+    check("success_mascot_hop2.dat / _warm.dat hold their own slices",
+          hop2 == {"5"} and warm == {"6"})
+
+    # Zero-success cell writes nan metrics (rate itself is a real 0.000).
+    v40 = {r["parties"]: r for r in _read_dat(os.path.join(out_dir, "veilid_mascot_40.dat"))}
+    z = v40.get("10", {})
+    check("veilid_mascot_40.dat N=10 (0 successes) has nan metrics",
+          z.get("n_success") == "0" and z.get("success_rate") == "0.000"
+          and all(z.get(c) == "nan" for c in ("total_median", "route_median", "mpc_median",
+                                              "tunnel_sent_kb", "tunnel_recv_kb")))
+    det = {(r["devnet"], r["parties"]): r
+           for r in _read_dat(os.path.join(out_dir, "detail_mascot.dat"))}
+    dz = det.get(("40", "10"), {})
+    check("detail_mascot.dat N=10 (0 successes) is all nan",
+          dz.get("n_success") == "0"
+          and all(v == "nan" for k, v in dz.items()
+                  if k not in ("devnet", "parties", "n_total", "n_success")))
+    d4 = det.get(("40", "4"), {})
+    check("detail_mascot.dat N=4 medians",
+          d4.get("rounds_median") == "40" and d4.get("mpc_self_median") == "18.00"
+          and d4.get("app_calls_sent_median") == "5.0"
+          and d4.get("tunnel_sent_mb_median") == "0.004" and d4.get("n_success") == "8")
+    check("detail_mascot.dat excludes hop2/warm cells",
+          ("40", "5") not in det and ("40", "6") not in det)
+
+    # Failures summary: per-cell, unknown reasons -> other, never pooled.
+    fs = _read_dat(os.path.join(out_dir, "failures_summary.dat"))
+    f10 = next((r for r in fs if r["protocol"] == "mascot" and r["devnet"] == "40"
+                and r["hop"] == "1" and r["warm"] == "false" and r["parties"] == "10"), {})
+    check("failures_summary.dat N=10 counts mpc_output/route_exchange/other",
+          f10.get("n_total") == "3" and f10.get("n_success") == "0"
+          and f10.get("mpc_output") == "1" and f10.get("route_exchange") == "1"
+          and f10.get("other") == "1")
+    check("failures_summary.dat keeps slices separate",
+          any(r["hop"] == "2" for r in fs) and any(r["warm"] == "true" for r in fs))
 
 
 # ---------------------------------------------------------------------------
@@ -1022,7 +1310,14 @@ def main():
     parser.add_argument("out_dir", nargs="?", help="Output directory for .dat files and claims.tex")
     parser.add_argument("--self-test", action="store_true",
                          help="Run internal self-tests (synthetic + fixture-based) and exit")
+    parser.add_argument("--regen-fixtures", action="store_true",
+                         help="Rewrite the persisted fixture CSVs under testdata/ and exit")
     args = parser.parse_args()
+
+    if args.regen_fixtures:
+        for p in write_fixtures(TESTDATA_DIR):
+            print(f"  wrote {p}")
+        sys.exit(0)
 
     if args.self_test:
         ok = run_self_test()

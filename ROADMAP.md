@@ -359,6 +359,96 @@ A fresh isolated network cannot form at 0.5.7. **Four interlocking chicken-and-e
 - [ ] Update `Dissertation/NOTES.md` ("Current State (Veilid 0.5.2)" §, CAS discussion)
 - [ ] Update project memory: SHAs, timing deltas, patch dispositions, new constraints
 
+### Phase 8 — v0.5.8 (2026-12-06/07, overnight, autonomous)
+
+Branches (not pushed): fork `upgrade/v0.5.8` (from `main` 0af0ac69), app `upgrade/veilid-0.5.8`
+(from `master` c3c20d8).
+
+- [x] **Fork merge** — fork `e7cd340b` merges upstream v0.5.8. One conflict
+  (`confirm_dial_info.rs`, genesis patch 1). Patch dispositions:
+  - Patch 1 (`b979a4f9`, peerless static confirmation): **kept, re-ported**. Upstream's new
+    validator-scaled quorum still needs `MIN_EXTERNAL_INFO_VALIDATIONS=2` live peers and an
+    empty inbound-protocol map still yields `DialInfoDetectionOutcome::Failed`, so a fresh
+    isolated network would still deadlock. Static path now returns `Confirmed` with the static
+    external addresses (fed to the new address-check reporting) and pins
+    `confirmed_validator_count` at the full quorum (no pointless quorum-upgrade re-tests).
+    The removed outbound-only periodic recheck branch is dropped with upstream.
+  - Patch 2 (`fac1a4d8`, BOOT v0 own-PeerInfo fallback): **kept** (auto-merged). Devnet still
+    bootstraps via BOOT v0 (`bootstrap_keys=[]`) and upstream's handler still returns only
+    routing-table peers, i.e. `[]` at genesis. Verified: nodes log `Bootstrap finished in ~4ms
+    via <bootstrap node>`.
+  - Patches 3/4 (`1c3655b4`, `b6c3fb2f`): untouched by upstream, kept.
+- [x] **Playground/ipspoof** — fork `12234169`: bootstrap node sets
+  `network.routing_table.serve_direct_bootstrap=true` (0.5.8 refuses BOOT/B01T otherwise; its
+  bootstrap list is empty so it is not "its own bootstrap"); openssl-sys 0.9.118 in fork lockfile.
+  Fork `5bdcd1a0`: crate-level `#![expect]`s for upstream's new workspace disallowed-macros/
+  methods census (playground = sync CLI, ipspoof = LD_PRELOAD shim); README note.
+  20-node devnet: all ports up in ~3s, every node `PublicInternet ready` in ~3-4s.
+- [x] **Market at 0.5.8** — app `acd2a51`: `open_dht_record(.., OpenDHTRecordOptions)`
+  (owner/shared-writer opens keep default rehydrate; read-only peeks + pre-delete open use
+  `rehydrate=false` via `dht::read_only_open_options()`); `NodeState.attachment_state` is the
+  typed `AttachmentState` and the UI compares levels via its new `Ord` (the old substring
+  match on Debug names treated AttachedFair/AttachedFull as idle); `detach()` idempotent
+  (0.5.8 errors "Not attached"). No TableDB/ProtectedStore/ValueData::new usage in the market.
+- [x] **Bugs found by the 0.5.8 runs** (all reproduce-before/verify-after; none are Veilid bugs):
+  - `f592a6c` per-record lease around every DHT open..close span (concurrent AppCall handlers
+    closed records under each other: "record not open" x36 in the 10-party run).
+  - `50807e1` bid announcements retried until they reach the **seller** (delivery to any peer
+    counted as success; seller missed bids, ran with 1 party, bidders stalled in route exchange).
+  - `3b4fa9f` master-registry flush is compare-and-merge: `set_dht_value`'s "network kept a
+    newer value" return was ignored, so concurrent startup flushes lost route entries for ~60s.
+  - `13149bf` winner waits <=10s for its own MPC result before rejecting the seller's challenge
+    (release-build race; bench failure_reason=key_delivery).
+  - `6d3e0cb` bench-auction reaps its devnet on exit (left 40 orphaned veilid-servers).
+  - `5c44e80` submit_bid resolves the listing first, retrying KeyNotFound for <=20s (failure
+    after publishing left an orphan bid; harness retry duplicated it).
+  - `f9ff3d0` run_mpc_direct.sh: LD_LIBRARY_PATH=<MP-SPDZ>/local/lib (parties exited 127 — the
+    July chain's `p1 rc=127`), check every party's cert, `openssl rehash` instead of c_rehash.
+  - `40434fd` ⭐ tunnel reorder->enqueue made atomic per stream: concurrent AppCall handlers could
+    enqueue seq n+1 before n, permuting the MP-SPDZ byte stream. MASCOT N>=5 aborted on every
+    party ("SECURITY BUG: insufficient checking", SIGABRT in Tree_MAC_Check dtor — confirmed via
+    systemd-coredump; same signature on a 0.5.7 baseline worktree, just rarer).
+  - Environment: MP-SPDZ `Player-Data` certs P0..P19 had expired (2026-08-10; shamir over Veilid
+    failed). Regenerated with 365-day validity + `openssl rehash` (untracked data, no commit).
+- [x] **Verification** — market: fmt, clippy `--all-targets -D warnings`, 243 tests green.
+  Fork: `cargo check --workspace`, `cargo test -p veilid-core --lib` 30/30, clippy on
+  playground/ipspoof clean. E2E (final binaries):
+
+  | Test | 0.5.7 (ROADMAP) | 0.5.8 final |
+  |---|---|---|
+  | CI `e2e_smoke_` (fast mode, 7 tests) | — | 7/7, 146.7s |
+  | CI `e2e_edge_` (fast mode, 8 tests) | — | 8/8, 186.9s |
+  | sequential | 109.2s | **100.0s** (also 100.0 earlier run) |
+  | concurrent | 81.2s | **74.4s / 99.5s** (two final-code runs; 3/3 more passes at 97-113s) |
+  | happy path | 67.2-90.3s | **53.6s / 72.1s** |
+  | scale 5-party | 366s (0.5.7 baseline worktree, 1 MPC abort) | **203s**, 0 aborts |
+  | scale 10-party | never green on record | **490.9s** PASS, 0 aborts |
+
+  bench-auction (release, devnet 40): mascot N=3 14.6s/29.1s, shamir N=3 14.1s, shamir N=6 69.7s,
+  mascot N=4 127.6s, mascot N=5 61.7s (old 0.5.3 smoke: 71-98s at N=3).
+- [ ] **Still open** — bench mascot N=5 iteration 2 failed in route_exchange (180s; "No
+  connection: could not get remote private route" for MPC routes; same error class is frequent
+  on the 0.5.7 baseline). One bench iteration (pre-`5c44e80`) saw a fresh listing stay
+  KeyNotFound to bidders for >30s on a cold 40-node devnet; not reproduced in the 12 later iterations.
+  `MP-SPDZ` binaries still link boost 1.83 from `local/lib` (`ldd`), not pinned 1.91 —
+  untouched, flagging only.
+
+Repro commands (paths from repo root):
+```
+cd Repos/veilid && cargo build --release -p veilid-server -p veilid-ipspoof -p veilid-playground
+LD_PRELOAD=$PWD/target/release/libveilid_ipspoof.so target/release/veilid-playground start 20 \
+  --base-port 5150 --veilid-server $PWD/target/release/veilid-server &      # CI-style devnet
+cd Repos/dissertationapp/market
+E2E_FAST_MODE=1 VEILID_BASE_PORT=5150 LD_PRELOAD=.../libveilid_ipspoof.so MP_SPDZ_DIR=.../MP-SPDZ \
+  cargo test --test integration_tests -- --ignored e2e_smoke_ --test-threads=1   # then e2e_edge_
+# MPC tests manage their own fresh devnet (no E2E_FAST_MODE, no external devnet):
+VEILID_BASE_PORT=5150 LD_PRELOAD=... MP_SPDZ_DIR=... cargo test --test integration_tests \
+  -- --ignored test_e2e_1_sequential_auctions --test-threads=1
+cargo build --release && LD_PRELOAD=... MP_SPDZ_DIR=... BENCH_MPC_PROTOCOL=mascot \
+  BENCH_DEVNET_SIZES=40 BENCH_PARTIES=3 BENCH_ITERS=1 BENCH_AUCTION_DURATION=10 \
+  BENCH_OUT=/path/smoke.csv ./target/release/bench-auction
+```
+
 ## Publication notes
 
 _Measurements and observations accumulate here per route until 1–2 routes are chosen._
