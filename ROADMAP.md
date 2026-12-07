@@ -507,3 +507,20 @@ _Measurements and observations accumulate here per route until 1–2 routes are 
   trial failed hard: conc 720s timeout); 5f deferred (no concurrency gap). Final: happy path
   **67.2s** (−42% vs 0.5.3), suite **284.9s** (−52%). `UPGRADE-0.5.7-SUMMARY.md` written for
   user perusal. NOTES.md + memory updated. Remaining: Phase 6 route choice (user decision).
+
+### Phase 9: Stall root cause and idiomatic 0.5.8 pass (2026-12-07)
+- [x] **Route churn** was self-inflicted. Veilid imports are idempotent and not refcounted, so one-shot broadcasts released the tunnel's routes. Fixed in `c379bb4`, with `peer_routes.rs` and a clippy lint.
+- [x] **MPC 5 s stalls** came from the market's max_connections of 32 (Veilid's library default) against ~42 peers. Evictions dropped relay forwards, each costing the 5 s RPC timeout. Fixed in `970fca9` (256).
+- [x] **Transport:** typed VeilidAPIError, retries only on transient errors, shared RoutingContexts (the data path had been on Reliable/default hop), concurrent Open, per-node HOSTS file.
+- [x] **Idiomatic packages:**
+  - N: unbounded updates, wait_for_attachment_condition, persistent identity.
+  - R: single leased broadcast route.
+  - D: RecordPool, watch_dht_values, get_dht_record_key.
+  - S: TableDB bid secrets.
+  - C: HPKE sealed key delivery (wire change).
+  - Watch-driven consumers.
+- [x] **Final pass** (`3e62463`): identity-authenticated MPC signals, registry anti-entropy, Close sent once, watch-driven route exchange, settle-gated bench.
+- [x] **Canonical dataset** `veilid_auction_final.csv`: 130/130, MASCOT N=3 at 6.6 s total. E2E all green, 393 tests.
+- [ ] Route exchange is a constant ~3.0 s for every N; investigate the fixed cadence.
+- [ ] Per-node registry subkeys (design note docs/registry-subkeys.md; prototype `idiom/registry-shards` not merged).
+- [ ] Upstream: genesis patches (milestone 7 / #415), and the sparse-routing-table/DHT split repro.
