@@ -553,7 +553,9 @@ def process_detail_files(veilid_rows, out_dir):
     by_proto = defaultdict(list)
     for key in sorted(groups.keys(), key=lambda k: (k[0], k[1], k[4])):
         by_proto[key[0]].append(key)
-    mb = 1.0 / (1024.0 * 1024.0)
+    # Decimal megabytes (1e6 B), matching MP-SPDZ's "Data sent = X MB" so the
+    # tunnel and MP-SPDZ columns are directly comparable.
+    mb = 1.0e-6
     for proto, keys in by_proto.items():
         rows = []
         for key in keys:
